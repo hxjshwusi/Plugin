@@ -116,28 +116,87 @@ class Outline : Form {
     struct RECT {public int left,top,right,bottom;}
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h,uint flag);
-    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h,uint msg,IntPtr w,IntPtr l);
-    public static bool Locate(IntPtr h,IntPtr overlay,Item item){
-        RECT r;if(!GetWindowRect(h,out r))return false;
-        try{Jump(item);}catch{}
-        System.Threading.Thread.Sleep(180);
-        int top=r.top+90,bottom=r.bottom-135;
-        var pt=new Point(r.left+(r.right-r.left)*3/5,(top+bottom)/2);
-        double prev=double.NaN;
-        for(int n=0;n<32;n++){
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint dx,uint dy,int data,UIntPtr extra);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    static void Log(string stage){
+        try{
+            var path=System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"navigation.log");
+            var line=DateTime.Now.ToString("HH:mm:ss.fff")+" "+stage+Environment.NewLine;
+            if(new System.IO.FileInfo(path).Exists && new System.IO.FileInfo(path).Length>65536)System.IO.File.WriteAllText(path,line);
+            else System.IO.File.AppendAllText(path,line);
+        }catch{}
+    }
+    static bool InView(Item item,int top,int bottom){
+        try{
             var b=item.anchor.Current.BoundingRectangle;
-            if(b.IsEmpty || b.Height<=0 || bottom<=top)return false;
-            if(b.Top>=top && b.Top<bottom || b.Top<top && b.Bottom>top+25)return true;
-            var focus=GetForegroundWindow();
-            if(focus!=h && focus!=overlay)return false;
-            var pane=WindowFromPoint(pt);
-            if(GetAncestor(pane,2)!=h || Math.Abs(prev-b.Top)<1)return false;
-            prev=b.Top;
-            double distance=b.Top-top-55;
-            int clicks=Math.Sign(-distance)*Math.Max(1,Math.Min(18,(int)(Math.Abs(distance)/100)));
-            if(!PostMessage(pane,0x020A,new IntPtr((clicks*120)<<16),new IntPtr((pt.Y<<16)|(pt.X&65535))))return false;
-            System.Threading.Thread.Sleep(165);
+            return !b.IsEmpty && b.Height>0 && !item.anchor.Current.IsOffscreen && b.Top<bottom && b.Bottom>top;
+        }catch{return false;}
+    }
+    static bool RangeJump(Item item,int top,int bottom){
+        var a=item.anchor;
+        for(int i=0;i<45 && a!=null;i++,a=TreeWalker.RawViewWalker.GetParent(a)){
+            if(a.Current.ControlType==ControlType.Window)break;
+            object p;
+            if(!a.TryGetCurrentPattern(TextPattern.Pattern,out p))continue;
+            var tp=(TextPattern)p;
+            System.Windows.Automation.Text.TextPatternRange range=null;
+            try{range=i==0?tp.DocumentRange:tp.RangeFromChild(item.anchor);}catch{}
+            if(range==null && item.text.Length>0){
+                var key=item.text.Substring(0,Math.Min(55,item.text.Length));
+                var doc=tp.DocumentRange;
+                var first=doc.FindText(key,false,false);
+                var last=doc.FindText(key,true,false);
+                if(first!=null && last!=null && first.Compare(last))range=first;
+            }
+            if(range==null)continue;
+            try{
+                range.ScrollIntoView(true);
+                System.Threading.Thread.Sleep(170);
+                if(InView(item,top,bottom))return true;
+                if(range.GetBoundingRectangles().Any(r=>!r.IsEmpty && r.Height>0 && r.Bottom>top && r.Top<bottom))return true;
+            }catch{}
         }
+        return false;
+    }
+    public static bool Locate(IntPtr h,IntPtr overlay,Item item,int gap=0){
+        RECT r;if(!GetWindowRect(h,out r))return false;
+        int top=r.top+Math.Min(90,(r.bottom-r.top)/5),bottom=r.bottom-Math.Min(135,(r.bottom-r.top)/4);
+        if(overlay!=IntPtr.Zero && GetForegroundWindow()!=h)return false;
+        try{Log("UIA "+Jump(item));}catch(Exception e){Log(e.GetType().Name);}
+        System.Threading.Thread.Sleep(220);
+        if(InView(item,top,bottom))return true;
+        try{if(RangeJump(item,top,bottom)){Log("range");return true;}}catch(Exception e){Log(e.GetType().Name);}
+        if(overlay==IntPtr.Zero)return false;
+        var pt=new Point(r.left+(r.right-r.left-gap)*3/5,(top+bottom)/2);
+        var saved=Cursor.Position;
+        bool moved=false;
+        double prev=double.NaN;
+        int stalled=0;
+        try{
+            for(int n=0;n<46;n++){
+                if(GetForegroundWindow()!=h || GetAncestor(WindowFromPoint(pt),2)!=h || (moved && Cursor.Position!=pt))return false;
+                if(new[]{1,2,16,17,18,27}.Any(k=>GetAsyncKeyState(k)<0))return false;
+                if(InView(item,top,bottom))return true;
+                var b=item.anchor.Current.BoundingRectangle;
+                double y=b.Top;
+                if(b.IsEmpty || b.Height<=0 || (y>=top && y<bottom)){
+                    var visible=Scan(h).Where(x=>InView(x,top,bottom)).ToList();
+                    if(visible.Count==0){Log("no visible anchors");return false;}
+                    if(visible.Any(x=>x.number==item.number && x.text==item.text))return true;
+                    y=visible[0].number>item.number?top-700:bottom+700;
+                }
+                Log("wheel y="+y+" viewport="+top+","+bottom);
+                if(prev==y && !b.IsEmpty && b.Height>0 && ++stalled>2)return false;
+                prev=y;
+                if(!moved){Cursor.Position=pt;moved=true;System.Threading.Thread.Sleep(65);}
+                if(Cursor.Position!=pt || GetForegroundWindow()!=h || GetAncestor(WindowFromPoint(pt),2)!=h)return false;
+                double d=y-top-55;
+                int clicks=Math.Sign(-d)*Math.Max(1,Math.Min(16,(int)(Math.Abs(d)/115)));
+                mouse_event(0x0800,0,0,clicks*120,UIntPtr.Zero);
+                System.Threading.Thread.Sleep(200);
+            }
+        }finally{if(moved && Cursor.Position==pt)Cursor.Position=saved;}
         return false;
     }
     IntPtr host;
@@ -158,21 +217,50 @@ class Outline : Form {
     string message="等待 ChatGPT";
     const int step=44;
     protected override bool ShowWithoutActivation {get{return true;}}
-    protected override CreateParams CreateParams {get{var cp=base.CreateParams;cp.ClassStyle|=0x20000;return cp;}}
+    protected override CreateParams CreateParams {get{var cp=base.CreateParams;return cp;}}
     void Filter(){
         shown.Clear();
         shown.AddRange(items.Where(x=>x.text.IndexOf(query.Text.Trim(),StringComparison.OrdinalIgnoreCase)>=0));
         start=0;hover=-1;LayoutBar();Invalidate();
+    }
+    int inset=-1,manual=-1;
+    static int PaneInset(IntPtr h,List<Item> data){
+        RECT r;if(!GetWindowRect(h,out r))return -1;
+        try{
+            var a=data.LastOrDefault();
+            if(a==null)return -1;
+            var el=a.anchor;
+            for(int i=0;i<32 && el!=null;i++,el=TreeWalker.RawViewWalker.GetParent(el)){
+                if(el.Current.ControlType==ControlType.Window)break;
+                var b=el.Current.BoundingRectangle;
+                if(b.IsEmpty || b.Width<360 || b.Height<300 || b.Right>r.right+1)continue;
+                object p;
+                if(el.TryGetCurrentPattern(ScrollPattern.Pattern,out p) && ((ScrollPattern)p).Current.VerticallyScrollable){
+                    if(b.Right<r.right-28)return Math.Max(0,r.right-(int)b.Right);
+                }
+            }
+            var bars=AE.FromHandle(h).FindAll(TreeScope.Descendants,new PropertyCondition(AE.ControlTypeProperty,ControlType.ScrollBar));
+            foreach(AE bar in bars){
+                var b=bar.Current.BoundingRectangle;
+                if(!b.IsEmpty && b.Height>200 && b.Width<45 && b.Right>r.left+(r.right-r.left)*0.45 && b.Right<=r.right)
+                    return r.right-(int)b.Right;
+            }
+        }catch{}
+        return -1;
+    }
+    int Edge(int width){
+        int gap=manual>=0?manual:inset>=0?inset:width>=1650?582:0;
+        return Math.Max(0,Math.Min(gap,width-390));
     }
     void LayoutBar(){
         RECT r;
         if(host==IntPtr.Zero || !GetWindowRect(host,out r))return;
         var area=Screen.FromHandle(host).WorkingArea;
         int top=Math.Max(area.Top,r.top),bottom=Math.Min(area.Bottom,r.bottom);
-        int right=Math.Min(area.Right,r.right)-18;
+        int right=Math.Min(area.Right,r.right)-Edge(r.right-r.left)-18;
         rows=Math.Max(1,Math.Min(shown.Count,Math.Max(1,(bottom-top-180)/step)));
         start=Math.Max(0,Math.Min(start,shown.Count-rows));
-        int w=open?354:44,h=rows*step+44;
+        int w=open?294:24,h=rows*step+44;
         var rect=new Rectangle(right-w,(top+bottom-h)/2,w,h);
         if(Bounds!=rect)Bounds=rect;
     }
@@ -185,7 +273,7 @@ class Outline : Form {
     protected override void OnSizeChanged(EventArgs e){
         base.OnSizeChanged(e);
         using(var p=new System.Drawing.Drawing2D.GraphicsPath()){
-            int d=36;
+            int d=Math.Min(36,Width);
             p.AddArc(0,0,d,d,180,90);p.AddArc(Width-d,0,d,d,270,90);
             p.AddArc(Width-d,Height-d,d,d,0,90);p.AddArc(0,Height-d,d,d,90,90);p.CloseFigure();
             var old=Region;Region=new Region(p);if(old!=null)old.Dispose();
@@ -201,15 +289,15 @@ class Outline : Form {
             var blue=Color.FromArgb(65,102,251);
             using(var pen=new Pen(active?blue:Color.FromArgb(215,215,215),active?4:3)){
                 pen.StartCap=pen.EndCap=System.Drawing.Drawing2D.LineCap.Round;
-                int delta=active?7:5;g.DrawLine(pen,Width-22-delta,y,Width-22+delta,y);
+                int delta=active?7:5;g.DrawLine(pen,Width-12-delta,y,Width-12+delta,y);
             }
-            if(open)TextRenderer.DrawText(g,x==null?(query.Text.Length>0?"没有匹配的问题":message):x.text,Font,new Rectangle(18,y-20,Width-69,40),active||hover==k?blue:Color.Gray,TextFormatFlags.Right|TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
+            if(open)TextRenderer.DrawText(g,x==null?(query.Text.Length>0?"没有匹配的问题":message):x.text,Font,new Rectangle(12,y-20,Width-45,40),active||hover==k?blue:Color.Gray,TextFormatFlags.Right|TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
         }
     }
     void Follow(){
         var h=GetForegroundWindow();
         if(h!=Handle && h!=host && h!=IntPtr.Zero && Target(h)){
-            host=h;items=new List<Item>();current=-1;query.Clear();Filter();next=DateTime.MinValue;
+            host=h;manual=inset=-1;items=new List<Item>();current=-1;query.Clear();Filter();next=DateTime.MinValue;
         }
         if(host==IntPtr.Zero || !IsWindow(host) || (h!=host && h!=Handle && !ContextMenuStrip.Visible)){
             tray.Text="ChatOutline · 等待激活 ChatGPT";if(Visible)Hide();return;
@@ -223,9 +311,9 @@ class Outline : Form {
         if(busy || host==IntPtr.Zero)return;
         busy=true;var h=host;
         try{
-            int visible=-1;
+            int visible=-1,detected=-1;
             var fresh=await Task.Run(()=>{
-                var data=Scan(h);
+                var data=Scan(h);detected=PaneInset(h,data);
                 RECT r;GetWindowRect(h,out r);
                 foreach(var x in data){
                     try{var b=x.anchor.Current.BoundingRectangle;
@@ -234,7 +322,7 @@ class Outline : Form {
                 }
                 return data;
             });
-            if(host!=h)return;
+            if(host!=h)return;inset=detected;
             bool changed=!fresh.Select(x=>x.text).SequenceEqual(items.Select(x=>x.text));
             message="未识别提问 · 右键刷新";
             if(changed){items=fresh;current=items.Count;Filter();}
@@ -245,18 +333,23 @@ class Outline : Form {
         finally{next=DateTime.Now.AddSeconds(4);Drain();}
     }
     async void Go(Item selected){
-        if(busy){queued=selected;return;}
-        busy=true;var h=host;var overlay=Handle;var snapshot=items;
+        Log("click "+selected.number+" busy="+busy);if(busy){queued=selected;return;}
+        busy=true;var h=host;var overlay=Handle;var snapshot=items;RECT win;GetWindowRect(h,out win);int gap=Edge(win.right-win.left);
+        if(GetForegroundWindow()==overlay)SetForegroundWindow(h);
+        Log("focus="+(GetForegroundWindow()==h));
         try{
             bool ok=await Task.Run(()=>{
                 var fresh=Scan(h);
                 int i=selected.number-1;
+                var hits=fresh.Where(x=>x.text==selected.text).ToList();
+                Log("rows="+fresh.Count+" matches="+hits.Count);
+                if(hits.Count==1)return Locate(h,overlay,hits[0],gap);
                 if(i>=fresh.Count || fresh[i].text!=selected.text || !fresh.Take(i).Select(x=>x.text).SequenceEqual(snapshot.Take(i).Select(x=>x.text)))return false;
-                return Locate(h,overlay,fresh[i]);
+                return Locate(h,overlay,fresh[i],gap);
             });
-            if(ok){current=selected.number;Invalidate();}
+            Log("verified="+ok);if(ok){current=selected.number;Invalidate();}
             else tip.Show("无法定位，请刷新目录",this,10,12,1800);
-        }catch{tip.Show("消息已失效",this,10,12,1800);}
+        }catch(Exception err){Log(err.GetType().Name);tip.Show("消息已失效",this,10,12,1800);}
         finally{next=DateTime.Now.AddSeconds(2);Drain();}
     }
     void ScrollRows(int delta){start=Math.Max(0,Math.Min(shown.Count-rows,start+delta));hover=-1;Invalidate();}
@@ -265,17 +358,20 @@ class Outline : Form {
         Text="ChatOutline";Font=new Font("Microsoft YaHei UI",11);BackColor=Color.White;
         DoubleBuffered=true;FormBorderStyle=FormBorderStyle.None;TopMost=true;ShowInTaskbar=false;
         StartPosition=FormStartPosition.Manual;Bounds=new Rectangle(-3000,-3000,44,88);
-        query.Visible=false;query.SetBounds(15,4,281,28);query.Font=new Font("Microsoft YaHei UI",10);
+        query.Visible=false;query.SetBounds(12,2,248,25);query.Font=new Font("Microsoft YaHei UI",10);
         Controls.Add(query);query.TextChanged+=delegate{Filter();};
         query.KeyDown+=(s,e)=>{if(e.KeyCode==Keys.Escape){query.Clear();query.Visible=false;}if(e.KeyCode==Keys.Enter && shown.Count>0)Go(shown[0]);};
         ContextMenuStrip=new ContextMenuStrip();
         ContextMenuStrip.Items.Add("搜索提问",null,delegate{Expand(true);query.Visible=true;Activate();query.Focus();});
+        ContextMenuStrip.Items.Add("重新跟随滚动条",null,delegate{manual=-1;Read();});
         ContextMenuStrip.Items.Add("刷新目录",null,delegate{Read();});
         ContextMenuStrip.Items.Add("退出",null,delegate{Close();});
-        MouseMove+=(s,e)=>{int k=Row(e.Y);if(k!=hover){hover=k;Invalidate();tip.SetToolTip(this,k>=0&&k<shown.Count?shown[k].text.Substring(0,Math.Min(240,shown[k].text.Length)):"");}};
+        bool dragging=false;
+        MouseDown+=(s,e)=>{if(e.Button==MouseButtons.Left && (ModifierKeys&Keys.Shift)!=0){dragging=true;Capture=true;}};
+        MouseMove+=(s,e)=>{if(dragging){RECT rect;GetWindowRect(host,out rect);manual=Math.Max(0,rect.right-Cursor.Position.X-30);LayoutBar();return;}int k=Row(e.Y);if(k!=hover){hover=k;Invalidate();tip.SetToolTip(this,k>=0&&k<shown.Count?shown[k].text.Substring(0,Math.Min(240,shown[k].text.Length)):"");}};
         MouseWheel+=(s,e)=>ScrollRows(-Math.Sign(e.Delta)*3);
-        MouseClick+=(s,e)=>{int k=Row(e.Y);if(e.Button==MouseButtons.Left && k>=0 && k<shown.Count)Go(shown[k]);};
-        tray.Icon=SystemIcons.Information;tray.Text="ChatOutline · 等待激活 ChatGPT";
+        MouseUp+=(s,e)=>{if(dragging){dragging=false;Capture=false;return;}int k=Row(e.Y);if(e.Button==MouseButtons.Left && k>=0 && k<shown.Count)Go(shown[k]);};
+        Log("started 0.6");tray.Icon=SystemIcons.Information;tray.Text="ChatOutline · 等待激活 ChatGPT";
         tray.ContextMenuStrip=new ContextMenuStrip();
         tray.ContextMenuStrip.Items.Add("ChatOutline · 退出",null,delegate{Close();});
         tray.Visible=true;FormClosed+=delegate{tray.Visible=false;tray.Dispose();};
@@ -290,6 +386,6 @@ class Outline : Form {
             if(a.Count!=3 || a[0].text!="第一句 第二句" || a[2].number!=3 || test("问题|#复制|#编辑消息|回答").Count!=1 || test("回答|#Copy").Count!=0)return 1;
             return test(string.Join("|",Enumerable.Repeat("You said:|A|#Copy|ChatGPT said:|B",1000))).Count==1000?0:2;
         }
-        bool first;using(var mutex=new System.Threading.Mutex(true,"ChatOutline_v04",out first)){if(!first)return 0;SetProcessDPIAware();Application.EnableVisualStyles();Application.Run(new Outline());return 0;}
+        bool first;using(var mutex=new System.Threading.Mutex(true,"ChatOutline_v06",out first)){if(!first)return 0;SetProcessDPIAware();Application.EnableVisualStyles();Application.Run(new Outline());return 0;}
     }
 }
