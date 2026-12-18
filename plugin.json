@@ -1,0 +1,10 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "chat-outline",
+  "version": "0.4.0",
+  "description": "Launch a local question navigation overlay for supported ChatGPT windows on Windows x64.",
+  "extensions": {"com.openai": {
+    "onboardingSkill": "./skills/chat-outline/SKILL.md",
+    "interface": {"displayName":"ChatOutline","shortDescription":"Windows 对话提问导航","category":"Productivity","brandColor":"#4166FB","defaultPrompt":["启动对话导航"]}
+  }}
+}
